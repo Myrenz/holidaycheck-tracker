@@ -4,12 +4,12 @@ HolidayCheck-Preistracker (Cloud / GitHub Actions & Lokal mit Patchright-Stealth
 
 - Flexibles Urlaubsfenster: 14.06.2027 - 28.06.2027 (7 Tage, Abflug FMO).
 - Automatischer Check auf bekannten RU-Fokus für russische Hotelketten.
-- Stabilitäts- & Anti-Block-Update:
-  * Nutzt Patchright + echtes Google Chrome (entfernt Playwrights CDP-Bot-Signatur)
-  * Menschliches Session-Warmup (Mausbewegungen, Scrollen, Wartezeit) für saubere Akamai-Cookies
-  * Behält funktionierende Sessions bei (kein unnötiger Profil-Reset alle 25 Hotels)
+- Akamai-Stabilitäts-Update:
+  * Nutzt Patchright + echtes Google Chrome ohne synthetische Mausbewegungen
+  * Wartet beim Warmup passiv auf das validierte Akamai-Cookie (_abck) und loggt den Warmup-Status
+  * Nutzt einen bestehenden Tab weiter statt 224 kalte Tabs ohne Referer zu öffnen
+  * Behält funktionierende Sessions bei (reine Abkühlpause alle 25 Hotels, Profil-Reset nur bei Block)
   * Erkennt /hi/-Redirects (keine Pauschalangebote) sofort ohne 40s-Timeout
-  * Löscht Profil nur bei echtem Block und legt gestaffelte Abkühlpausen ein
 """
 import argparse
 import csv
@@ -44,9 +44,9 @@ SEARCH_QUERY = "?_offer=adults:2,airport:~FMO,departureDate:2027-06-14,duration:
 
 MIN_OK, MAX_OK = 1000, 20000
 PAUSE_HOTEL = (4.0, 7.5)               # ruhiges Tempo pro Hotel
-PAUSE_BATCH = (45, 70)                 # reine Abkühlpause alle 25 Hotels (Session bleibt erhalten!)
-BLOCK_COOLDOWNS = (95, 180, 300)       # gestaffelte Pause nur bei echtem Block
-MAX_CONSECUTIVE_FAILS = 5              # sauberer Abbruch bei anhaltender IP-Sperre
+PAUSE_BATCH = (45, 70)                 # reine Abkühlpause alle 25 Hotels (Session bleibt erhalten)
+BLOCK_COOLDOWNS = (65, 120, 180)       # gestaffelte Pause nur bei echtem Block
+MAX_CONSECUTIVE_FAILS = 4              # sauberer Abbruch bei anhaltender Sperre
 WAIT_FOR_API_S = 40
 FLUSH_EVERY = 25
 POST_CHUNK = 100
@@ -420,21 +420,6 @@ def click_consent_if_present(page) -> bool:
     return False
 
 
-def human_nudge(page) -> None:
-    """Simuliert kurze Mausbewegungen und leichtes Scrollen für Akamais Sensor-Validierung."""
-    try:
-        for _ in range(3):
-            x = random.randint(250, 1100)
-            y = random.randint(200, 680)
-            page.mouse.move(x, y, steps=random.randint(8, 18))
-            page.wait_for_timeout(random.randint(250, 600))
-        page.mouse.wheel(0, random.randint(180, 420))
-        page.wait_for_timeout(random.randint(600, 1100))
-        page.mouse.wheel(0, -random.randint(80, 180))
-    except Exception:
-        pass
-
-
 def reset_profile() -> None:
     """Löscht gespeicherte Browser-Cookies/Profil, damit geflaggte Akamai-Sessions verworfen werden."""
     shutil.rmtree(PROFILE_DIR, ignore_errors=True)
@@ -475,29 +460,47 @@ def open_context(p, show: bool):
     raise last_err
 
 
-def warmup_session(ctx) -> None:
-    """Besucht die Startseite mit menschlicher Interaktion, damit Akamai das _abck-Cookie validiert."""
-    page = ctx.new_page()
+def _abck_state(ctx) -> str:
+    try:
+        for c in ctx.cookies(["https://www.holidaycheck.de"]):
+            if c.get("name") == "_abck":
+                val = c.get("value") or ""
+                if "~0~" in val:
+                    return "valid(~0~)"
+                if "~-1~" in val:
+                    return "unverified(~-1~)"
+                return "set"
+    except Exception:
+        pass
+    return "missing"
+
+
+def warmup_session(ctx):
+    """Besucht die Startseite passiv (ohne synthetische Maus-Events) und gibt den aktiven Tab zurück."""
+    page = ctx.pages[0] if ctx.pages else ctx.new_page()
     try:
         print("Wärme HolidayCheck-Session auf ...")
-        page.goto("https://www.holidaycheck.de/", wait_until="domcontentloaded", timeout=45_000)
-        page.wait_for_timeout(random.randint(3500, 5000))
-        if click_consent_if_present(page):
-            print("   ↳ Cookie-Banner akzeptiert")
-            page.wait_for_timeout(random.randint(1500, 2500))
-        human_nudge(page)
-        page.wait_for_timeout(random.randint(2500, 4000))
+        resp = page.goto("https://www.holidaycheck.de/", wait_until="domcontentloaded", timeout=45_000)
+        status = resp.status if resp is not None else None
+        # Passiv warten, bis Akamai sein Hintergrund-Sensor-Cookie aktualisiert
+        t0 = time.time()
+        consent_done = False
+        while time.time() - t0 < 10:
+            if not consent_done and (time.time() - t0) >= 2.5:
+                consent_done = True
+                if click_consent_if_present(page):
+                    print("   ↳ Cookie-Banner akzeptiert")
+            if _abck_state(ctx) == "valid(~0~)" and (time.time() - t0) >= 4.0:
+                break
+            page.wait_for_timeout(800)
+        print(f"   ↳ Warmup fertig (HTTP={status}, _abck={_abck_state(ctx)})")
     except Exception as e:
         print(f"   ↳ Warmup-Hinweis: {type(e).__name__}")
-    finally:
-        try:
-            page.close()
-        except Exception:
-            pass
+    return page
 
 
 def rotate_browser(p, ctx, show: bool, wait_s: float, reason: str):
-    """Schließt Browser, löscht Profil, wartet ab und startet eine frisch validierte Session."""
+    """Schließt Browser, löscht Profil, wartet ab und startet eine frische Session."""
     print(f"   ↳ {reason} ({wait_s:.0f}s Pause + frisches Profil) ...", flush=True)
     if ctx is not None:
         try:
@@ -507,12 +510,11 @@ def rotate_browser(p, ctx, show: bool, wait_s: float, reason: str):
     reset_profile()
     time.sleep(wait_s)
     new_ctx = open_context(p, show)
-    warmup_session(new_ctx)
-    return new_ctx
+    new_page = warmup_session(new_ctx)
+    return new_ctx, new_page
 
 
-def fetch_offers(ctx, url: str, need_meta: bool = False):
-    page = ctx.new_page()
+def fetch_offers(page, url: str, need_meta: bool = False):
     hits, seen = [], []
     api_blocked_status = None
 
@@ -538,7 +540,7 @@ def fetch_offers(ctx, url: str, need_meta: bool = False):
     redirected_to_info = False
     meta = {}
     try:
-        main = page.goto(url, wait_until="domcontentloaded", timeout=60_000)
+        main = page.goto(url, wait_until="domcontentloaded", timeout=60_000, referer="https://www.holidaycheck.de/")
         if main is not None and main.status in (400, 403, 429):
             blocked = True
             block_reason = f"page:{main.status}"
@@ -688,7 +690,7 @@ def fetch_offers(ctx, url: str, need_meta: bool = False):
         return payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta
     finally:
         try:
-            page.close()
+            page.remove_listener("response", on_response)
         except Exception:
             pass
 
@@ -786,9 +788,9 @@ def mode_probe(hotels, show: bool):
     print(f"PROBE mit: {h['name']}\n{h['scrape_url']}\n")
     with sync_playwright() as p:
         ctx = open_context(p, show)
-        warmup_session(ctx)
+        page = warmup_session(ctx)
         payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
-            ctx, h["scrape_url"], need_meta=True
+            page, h["scrape_url"], need_meta=True
         )
         ctx.close()
     print(f"Blockiert: {blocked} ({block_reason}) | Info-Redirect: {redirected_to_info}")
@@ -821,7 +823,7 @@ def mode_run(hotels, show: bool) -> int:
 
     with sync_playwright() as p:
         ctx = open_context(p, show)
-        warmup_session(ctx)
+        page = warmup_session(ctx)
         try:
             for i, h in enumerate(hotels, 1):
                 name = h["name"]
@@ -837,7 +839,7 @@ def mode_run(hotels, show: bool) -> int:
                 for attempt in (1, 2):
                     try:
                         payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
-                            ctx, scrape_url, need_meta=need_meta
+                            page, scrape_url, need_meta=need_meta
                         )
                         price, details = extract_price(payloads)
                         status = ""
@@ -845,14 +847,15 @@ def mode_run(hotels, show: bool) -> int:
                             block_level = 0
                             break
                         if redirected_to_info:
-                            # Infoseiten-Redirect (kein Pauschalangebot) – nicht unnötig wiederholen
                             break
                         if blocked:
-                            wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
-                            block_level += 1
                             if attempt == 1:
+                                wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 15)
+                                block_level += 1
                                 print("")
-                                ctx = rotate_browser(p, ctx, show, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})")
+                                ctx, page = rotate_browser(
+                                    p, ctx, show, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})"
+                                )
                                 print(f"   ↳ Wiederhole [{i}/{len(hotels)}] {name} ... ", end="", flush=True)
                             else:
                                 break
@@ -863,7 +866,9 @@ def mode_run(hotels, show: bool) -> int:
                         err_msg = str(e).splitlines()[0][:80] if str(e) else ""
                         status = f"error:{type(e).__name__}({err_msg})"
                         print("")
-                        ctx = rotate_browser(p, ctx, show, random.uniform(10, 15), f"Browser-Neustart nach {type(e).__name__}")
+                        ctx, page = rotate_browser(
+                            p, ctx, show, random.uniform(10, 15), f"Browser-Neustart nach {type(e).__name__}"
+                        )
 
                 upd = dict(h["auto_update"])
                 if not h["has_name"] and meta.get("name"):
@@ -916,14 +921,20 @@ def mode_run(hotels, show: bool) -> int:
                 if i % FLUSH_EVERY == 0:
                     post_ok = flush_rows(buffer, updates_buffer) and post_ok
                     if i < len(hotels) and not blocked:
-                        # Nur ruhig abkühlen, funktionierende Session NICHT wegwerfen
+                        # Funktionierende Session behalten, nur ruhig abkühlen & Tab frisch halten
                         batch_wait = random.uniform(*PAUSE_BATCH)
                         print(f"   ↳ Geplante Pause nach {i} Hotels ({batch_wait:.0f}s, Session bleibt aktiv) ...", flush=True)
                         time.sleep(batch_wait)
+                        try:
+                            new_page = ctx.new_page()
+                            page.close()
+                            page = new_page
+                        except Exception:
+                            pass
 
                 if blocked and consecutive > 0:
-                    wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
-                    ctx = rotate_browser(p, ctx, show, wait_s, "Abkühlpause vor nächstem Hotel")
+                    wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 15)
+                    ctx, page = rotate_browser(p, ctx, show, wait_s, "Abkühlpause vor nächstem Hotel")
                 elif i % FLUSH_EVERY != 0:
                     time.sleep(random.uniform(*PAUSE_HOTEL))
         finally:
