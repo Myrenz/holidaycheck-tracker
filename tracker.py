@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-HolidayCheck-Preistracker (Cloud / GitHub Actions & Lokal mit Patchright-Stealth)
+HolidayCheck-Preistracker (GitHub Actions mit FRITZ!Box-VPN / optionalem Proxy & Lokal)
 
-- Flexibles Urlaubsfenster: 14.06.2027 - 28.06.2027 (7 Tage, Abflug FMO).
-- Automatischer Check auf bekannten RU-Fokus für russische Hotelketten.
-- Akamai-Stabilitäts-Update:
-  * Nutzt Patchright + echtes Google Chrome ohne synthetische Mausbewegungen
-  * Wartet beim Warmup passiv auf das validierte Akamai-Cookie (_abck) und loggt den Warmup-Status
-  * Nutzt einen bestehenden Tab weiter statt 224 kalte Tabs ohne Referer zu öffnen
-  * Behält funktionierende Sessions bei (reine Abkühlpause alle 25 Hotels, Profil-Reset nur bei Block)
-  * Erkennt /hi/-Redirects (keine Pauschalangebote) sofort ohne 40s-Timeout
+Features dieser Version:
+- Patchright + echtes Google Chrome (kein Fake-User-Agent, kein Asset-Blocking)
+- Live-Preis-Check: wartet auf Abschluss von "wir kontaktieren den Veranstalter"
+  und wertet nur die aktuellste API-Antwort aus (keine Phantom-/Cache-Preise)
+- 3-Paket-Aufteilung (--chunk 1/3, 2/3, 3/3, 1/2, 2/2 oder all) gegen Akamais IP-Limit
+- Gecachtes Chrome-Profil + Weiternutzung des offenen Tabs (schont die Session)
+- Automatische /hi/ -> /ho/ Umwandlung & sofortige Info-Redirect-Erkennung
+- Automatische Stammdaten-Ergänzung (Region, Ort, Sterne, Tags, Bild, RU-Fokus)
+- Optionaler HTTP/SOCKS-Proxy via Umgebungsvariable PROXY_URL (leer = direkt/VPN)
 """
 import argparse
 import csv
@@ -33,21 +34,22 @@ import requests
 SHEET_ID = (os.getenv("SHEET_ID") or "").strip()
 WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or "").strip()
 WEBHOOK_TOKEN = (os.getenv("WEBHOOK_TOKEN") or "123456789").strip()
+PROXY_URL = (os.getenv("PROXY_URL") or "").strip()
 
-# Standardmäßig echtes Chrome nutzen (Fallback automatisch auf Edge/Chromium)
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "chrome").strip()
 API_HINT = os.getenv("API_HINT", "all-offers-service")
 
-# EXAKTE SUCHPARAMETER (Flexibel im Urlaubsfenster 14.06.2027 - 28.06.2027, 7 Tage, Abflug FMO, 2 Erw.)
+# EXAKTE SUCHPARAMETER (14.06.2027 - 28.06.2027, 7 Tage, Abflug FMO, 2 Erw.)
 SEARCH_QUERY = "?_offer=adults:2,airport:~FMO,departureDate:2027-06-14,duration:7,returnDate:2027-06-28,rooms:a-a"
 # -----------------------------------------------------------------------------
 
 MIN_OK, MAX_OK = 1000, 20000
-PAUSE_HOTEL = (4.0, 7.5)               # ruhiges Tempo pro Hotel
-PAUSE_BATCH = (45, 70)                 # reine Abkühlpause alle 25 Hotels (Session bleibt erhalten)
-BLOCK_COOLDOWNS = (65, 120, 180)       # gestaffelte Pause nur bei echtem Block
-MAX_CONSECUTIVE_FAILS = 4              # sauberer Abbruch bei anhaltender Sperre
+PAUSE_HOTEL = (4.5, 8.0)               # ruhiges Tempo pro Hotel
+PAUSE_BATCH = (45, 70)                 # reine Abkühlpause alle 25 Hotels (Session & Tab bleiben offen)
+BLOCK_COOLDOWNS = (90, 160, 240)       # gestaffelte Pause bei echtem Block
+MAX_CONSECUTIVE_FAILS = 3              # sauberer Abbruch zur IP-Schonung
 WAIT_FOR_API_S = 40
+LIVE_CHECK_WAIT_S = 15                 # max. Wartezeit auf Live-Prüfung beim Veranstalter
 FLUSH_EVERY = 25
 POST_CHUNK = 100
 
@@ -63,6 +65,10 @@ HI_URL_RE = re.compile(
 )
 BLOCK_TEXT_RE = re.compile(
     r"diese funktionalität steht gerade nicht zur verfügung|access denied|zugriff verweigert|bitte kontaktieren sie unseren support mit dieser referenz",
+    re.I,
+)
+RECALC_TEXT_RE = re.compile(
+    r"wir kontaktieren den veranstalter|einen moment bitte",
     re.I,
 )
 
@@ -228,6 +234,39 @@ def normalize_offer_url(raw_url: str) -> str:
     return base_url + SEARCH_QUERY
 
 
+def slice_chunk(hotels: list[dict], chunk_str: str) -> tuple[list[dict], int, int]:
+    """Teilt die Hotelliste lückenlos in gleichmäßige Pakete (z. B. '1/3', '2/3', '3/3', 'all')."""
+    s = (chunk_str or "").strip().lower()
+    if not s or s == "all":
+        return hotels, 1, len(hotels)
+    if "/" not in s:
+        raise ValueError(f"Ungültiges Chunk-Format '{chunk_str}' (erwartet z. B. 1/3, 2/3, 3/3 oder all)")
+    part_s, total_s = s.split("/", 1)
+    part, total = int(part_s), int(total_s)
+    if not (1 <= part <= total):
+        raise ValueError(f"Ungültiger Chunk '{chunk_str}'")
+    n = len(hotels)
+    start = (part - 1) * n // total
+    end = part * n // total
+    return hotels[start:end], start + 1, end
+
+
+def parse_proxy(proxy_url: str) -> dict | None:
+    if not proxy_url:
+        return None
+    u = urlparse(proxy_url)
+    if not u.hostname:
+        return None
+    scheme = u.scheme or "http"
+    server = f"{scheme}://{u.hostname}:{u.port}" if u.port else f"{scheme}://{u.hostname}"
+    cfg = {"server": server}
+    if u.username:
+        cfg["username"] = u.username
+    if u.password:
+        cfg["password"] = u.password
+    return cfg
+
+
 # ------------------------------ Zeit -----------------------------------------
 def _last_sunday(year: int, month: int) -> dt.date:
     d = dt.date(year, month, 31)
@@ -333,14 +372,21 @@ def to_number(v):
 
 
 def extract_price(payloads: list) -> tuple[float | None, str]:
-    best_price = None
-    best_source = ""
+    """Wertet nur die neueste API-Antwort nach der Live-Prüfung aus (verwirft Cache-/Phantompreise)."""
     for data in reversed(payloads):
         if not isinstance(data, dict):
             continue
-        offers = (data.get("data") or {}).get("offers", [])
-        if not isinstance(offers, list) or len(offers) == 0:
+        data_obj = data.get("data")
+        if not isinstance(data_obj, dict) or "offers" not in data_obj:
             continue
+        offers = data_obj.get("offers")
+        if not isinstance(offers, list):
+            continue
+        if len(offers) == 0:
+            return None, ""
+
+        best_price = None
+        best_source = ""
         for offer in offers:
             if not isinstance(offer, dict):
                 continue
@@ -361,11 +407,13 @@ def extract_price(payloads: list) -> tuple[float | None, str]:
                     if v is not None and MIN_OK <= v <= MAX_OK:
                         val, src = v, "api=price"
 
-            if val is not None:
-                if best_price is None or val < best_price:
-                    best_price = val
-                    best_source = src
-    return best_price, best_source
+            if val is not None and (best_price is None or val < best_price):
+                best_price = val
+                best_source = src
+
+        if best_price is not None:
+            return best_price, best_source
+    return None, ""
 
 
 def classify_failure(payloads: list, blocked: bool, redirected_to_info: bool = False) -> str:
@@ -375,11 +423,11 @@ def classify_failure(payloads: list, blocked: bool, redirected_to_info: bool = F
         return "no_offer"
     if not payloads:
         return "no_response"
-    for data in payloads:
+    for data in reversed(payloads):
         if isinstance(data, dict):
             offers = (data.get("data") or {}).get("offers")
-            if isinstance(offers, list) and len(offers) == 0:
-                return "no_offer"
+            if isinstance(offers, list):
+                return "no_offer" if len(offers) == 0 else "unparsed"
     return "unparsed"
 
 
@@ -426,6 +474,7 @@ def reset_profile() -> None:
 
 
 def open_context(p, show: bool):
+    existed = PROFILE_DIR.exists() and any(PROFILE_DIR.iterdir())
     PROFILE_DIR.mkdir(exist_ok=True)
     args = ["--lang=de-DE"]
     if sys.platform != "win32":
@@ -436,6 +485,9 @@ def open_context(p, show: bool):
         "no_viewport": True,
         "args": args,
     }
+    proxy_cfg = parse_proxy(PROXY_URL)
+    if proxy_cfg:
+        base_kwargs["proxy"] = proxy_cfg
 
     channels = []
     if BROWSER_CHANNEL and BROWSER_CHANNEL != "chromium":
@@ -453,26 +505,12 @@ def open_context(p, show: bool):
             kwargs["channel"] = ch
         try:
             ctx = p.chromium.launch_persistent_context(str(PROFILE_DIR), **kwargs)
-            print(f"Browser-Kanal: {ch or 'chromium'}")
+            proxy_info = f", Proxy: {proxy_cfg['server']}" if proxy_cfg else ""
+            print(f"Browser-Kanal: {ch or 'chromium'} (Profil: {'gecacht' if existed else 'frisch'}{proxy_info})")
             return ctx
         except Exception as e:
             last_err = e
     raise last_err
-
-
-def _abck_state(ctx) -> str:
-    try:
-        for c in ctx.cookies(["https://www.holidaycheck.de"]):
-            if c.get("name") == "_abck":
-                val = c.get("value") or ""
-                if "~0~" in val:
-                    return "valid(~0~)"
-                if "~-1~" in val:
-                    return "unverified(~-1~)"
-                return "set"
-    except Exception:
-        pass
-    return "missing"
 
 
 def warmup_session(ctx):
@@ -482,18 +520,13 @@ def warmup_session(ctx):
         print("Wärme HolidayCheck-Session auf ...")
         resp = page.goto("https://www.holidaycheck.de/", wait_until="domcontentloaded", timeout=45_000)
         status = resp.status if resp is not None else None
-        # Passiv warten, bis Akamai sein Hintergrund-Sensor-Cookie aktualisiert
-        t0 = time.time()
-        consent_done = False
-        while time.time() - t0 < 10:
-            if not consent_done and (time.time() - t0) >= 2.5:
-                consent_done = True
-                if click_consent_if_present(page):
-                    print("   ↳ Cookie-Banner akzeptiert")
-            if _abck_state(ctx) == "valid(~0~)" and (time.time() - t0) >= 4.0:
+        for _ in range(3):
+            page.wait_for_timeout(1800)
+            if click_consent_if_present(page):
+                print("   ↳ Cookie-Banner akzeptiert")
+                page.wait_for_timeout(1500)
                 break
-            page.wait_for_timeout(800)
-        print(f"   ↳ Warmup fertig (HTTP={status}, _abck={_abck_state(ctx)})")
+        print(f"   ↳ Warmup fertig (HTTP={status})")
     except Exception as e:
         print(f"   ↳ Warmup-Hinweis: {type(e).__name__}")
     return page
@@ -512,6 +545,32 @@ def rotate_browser(p, ctx, show: bool, wait_s: float, reason: str):
     new_ctx = open_context(p, show)
     new_page = warmup_session(new_ctx)
     return new_ctx, new_page
+
+
+def wait_for_live_offer_check(page) -> None:
+    """Wartet, bis HolidayCheck die Live-Prüfung beim Veranstalter abgeschlossen hat."""
+    page.wait_for_timeout(1500)
+    t_live = time.time()
+    while time.time() - t_live < LIVE_CHECK_WAIT_S:
+        try:
+            txt = page.evaluate("() => document.body ? document.body.innerText.slice(0, 2500) : ''") or ""
+            if not RECALC_TEXT_RE.search(txt):
+                break
+        except Exception:
+            break
+        page.wait_for_timeout(750)
+    page.wait_for_timeout(1500)
+
+
+def _has_offers_payload(hits: list) -> bool:
+    for r in list(hits):
+        try:
+            data = r.json()
+            if isinstance(data, dict) and isinstance(data.get("data"), dict) and "offers" in data["data"]:
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def fetch_offers(page, url: str, need_meta: bool = False):
@@ -545,18 +604,20 @@ def fetch_offers(page, url: str, need_meta: bool = False):
             blocked = True
             block_reason = f"page:{main.status}"
 
-        # Wenn HolidayCheck von /ho/... auf die reine Infoseite /hi/... umleitet, gibt es keine Angebote
         if not blocked and "/hi/" in (page.url or "") and "/ho/" not in (page.url or ""):
             redirected_to_info = True
 
         t0 = time.time()
-        has_real_offers = False
         clicked_consent = False
         checked_block_text = False
+        got_offers_api = False
         while not blocked and not redirected_to_info and (time.time() - t0 < WAIT_FOR_API_S):
             if api_blocked_status is not None:
                 blocked = True
                 block_reason = f"api:{api_blocked_status}"
+                break
+            if hits and _has_offers_payload(hits):
+                got_offers_api = True
                 break
             if not checked_block_text and not hits and (time.time() - t0) >= 2.5:
                 checked_block_text = True
@@ -571,21 +632,11 @@ def fetch_offers(page, url: str, need_meta: bool = False):
             if not clicked_consent and not hits and (time.time() - t0) >= 4:
                 clicked_consent = True
                 click_consent_if_present(page)
-            for r in list(hits):
-                try:
-                    data = r.json()
-                    offers = (data.get("data") or {}).get("offers", [])
-                    if isinstance(offers, list) and len(offers) > 0:
-                        has_real_offers = True
-                        break
-                except Exception:
-                    pass
-            if has_real_offers:
-                page.wait_for_timeout(1500)
-                break
-            page.wait_for_timeout(750)
+            page.wait_for_timeout(500)
 
-        if not hits and not redirected_to_info and re.search(r"access denied|zugriff verweigert|robot|captcha", page.title() or "", re.I):
+        if got_offers_api:
+            wait_for_live_offer_check(page)
+        elif not redirected_to_info and re.search(r"access denied|zugriff verweigert|robot|captcha", page.title() or "", re.I):
             blocked = True
             block_reason = block_reason or "title-block"
 
@@ -606,7 +657,7 @@ def fetch_offers(page, url: str, need_meta: bool = False):
             ))
 
         payloads = []
-        for r in hits:
+        for r in list(hits):
             try:
                 payloads.append(r.json())
             except Exception:
@@ -776,7 +827,7 @@ def mode_setup():
     sync_playwright = get_sync_playwright()
     with sync_playwright() as p:
         ctx = open_context(p, show=True)
-        page = ctx.new_page()
+        page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto("https://www.holidaycheck.de/", timeout=60_000)
         input("Cookie-Banner bestätigen. Dann hier ENTER drücken ... ")
         ctx.close()
@@ -805,13 +856,14 @@ def mode_probe(hotels, show: bool):
     print(f"Rohdaten gespeichert: {out} ({len(payloads)} API-Antworten)")
 
 
-def mode_run(hotels, show: bool) -> int:
+def mode_run(hotels, show: bool, chunk_label: str = "all") -> int:
     sync_playwright = get_sync_playwright()
 
     if not verify_webhook_and_push_images(hotels):
         print("ABBRUCH VOR START: Bitte Google Apps Script als 'Neue Version' bereitstellen!")
         return 2
 
+    print(f"Starte Lauf (Paket: {chunk_label}, {len(hotels)} Hotels)\n")
     ts = berlin_now().strftime("%Y-%m-%d %H:%M")
     buffer: list = []
     updates_buffer: list = []
@@ -850,12 +902,16 @@ def mode_run(hotels, show: bool) -> int:
                             break
                         if blocked:
                             if attempt == 1:
-                                wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 15)
+                                wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
                                 block_level += 1
                                 print("")
-                                ctx, page = rotate_browser(
-                                    p, ctx, show, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})"
-                                )
+                                if block_level == 1:
+                                    print(f"   ↳ Block erkannt ({block_reason or 'unbekannt'}) – kühle {wait_s}s ab (Profil bleibt) ...", flush=True)
+                                    time.sleep(wait_s)
+                                else:
+                                    ctx, page = rotate_browser(
+                                        p, ctx, show, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})"
+                                    )
                                 print(f"   ↳ Wiederhole [{i}/{len(hotels)}] {name} ... ", end="", flush=True)
                             else:
                                 break
@@ -914,26 +970,19 @@ def mode_run(hotels, show: bool) -> int:
                 buffer.append(row)
 
                 if consecutive >= MAX_CONSECUTIVE_FAILS:
-                    print(f"\nAbbruch: {consecutive} Fehlschläge in Folge")
+                    print(f"\nAbbruch: {consecutive} Fehlschläge in Folge (IP-Schonung)")
                     aborted = True
                     break
 
                 if i % FLUSH_EVERY == 0:
                     post_ok = flush_rows(buffer, updates_buffer) and post_ok
                     if i < len(hotels) and not blocked:
-                        # Funktionierende Session behalten, nur ruhig abkühlen & Tab frisch halten
                         batch_wait = random.uniform(*PAUSE_BATCH)
-                        print(f"   ↳ Geplante Pause nach {i} Hotels ({batch_wait:.0f}s, Session bleibt aktiv) ...", flush=True)
+                        print(f"   ↳ Geplante Pause nach {i} Hotels ({batch_wait:.0f}s, Session & Tab bleiben aktiv) ...", flush=True)
                         time.sleep(batch_wait)
-                        try:
-                            new_page = ctx.new_page()
-                            page.close()
-                            page = new_page
-                        except Exception:
-                            pass
 
                 if blocked and consecutive > 0:
-                    wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 15)
+                    wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
                     ctx, page = rotate_browser(p, ctx, show, wait_s, "Abkühlpause vor nächstem Hotel")
                 elif i % FLUSH_EVERY != 0:
                     time.sleep(random.uniform(*PAUSE_HOTEL))
@@ -959,18 +1008,22 @@ def main() -> int:
     ap.add_argument("--probe", action="store_true")
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--chunk", type=str, default="all", help="Teilbereich, z. B. 1/3, 2/3, 3/3, 1/2, 2/2 oder all")
     args, _ = ap.parse_known_args()
 
     if args.setup:
         return mode_setup() or 0
     hotels = load_hotels(None)
+    total_all = len(hotels)
+    hotels, start_idx, end_idx = slice_chunk(hotels, args.chunk)
     if args.limit:
         hotels = hotels[: args.limit]
     if not hotels:
         return 1
     if args.probe:
         return mode_probe(hotels, args.show) or 0
-    return mode_run(hotels, args.show)
+    chunk_label = f"{args.chunk} (Hotels {start_idx}-{end_idx} von {total_all})" if args.chunk.lower() != "all" else f"all ({total_all})"
+    return mode_run(hotels, args.show, chunk_label=chunk_label)
 
 
 if __name__ == "__main__":
