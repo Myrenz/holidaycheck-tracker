@@ -49,14 +49,6 @@ jobs:
           pip install requests patchright openpyxl
           patchright install --with-deps chrome || patchright install --with-deps chromium
 
-      - name: Restore Chrome Profile Cache
-        uses: actions/cache/restore@v4
-        with:
-          path: browser_profile
-          key: hc-chrome-profile-${{ github.run_id }}
-          restore-keys: |
-            hc-chrome-profile-
-
       - name: Start WireGuard VPN (Fritz!Box Namespace)
         env:
           WIREGUARD_CONFIG: ${{ secrets.WIREGUARD_CONFIG }}
@@ -189,18 +181,6 @@ jobs:
               "BROWSER_CHANNEL=chrome" \
               xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" "$PYTHON_BIN" -u tracker.py --show --chunk "$CHUNK" --limit "$LIMIT"
           fi
-
-      - name: Trim Chrome Profile Cache
-        if: success()
-        run: |
-          rm -rf browser_profile/Default/Cache browser_profile/Default/"Code Cache" browser_profile/Default/GPUCache browser_profile/GrShaderCache browser_profile/ShaderCache || true
-
-      - name: Save Chrome Profile Cache
-        if: success()
-        uses: actions/cache/save@v4
-        with:
-          path: browser_profile
-          key: hc-chrome-profile-${{ github.run_id }}
 
       - name: Stop WireGuard VPN
         if: always()
