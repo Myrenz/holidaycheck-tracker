@@ -54,13 +54,30 @@ jobs:
       - name: Install Dependencies
         env:
           ENGINE: ${{ github.event.inputs.engine || 'camoufox' }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           sudo grep -rl "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f || true
           sudo sed -i '/packages\.microsoft\.com/d' /etc/apt/sources.list 2>/dev/null || true
           python -m pip install --upgrade pip
           if [ "$ENGINE" = "camoufox" ]; then
             pip install requests openpyxl camoufox
-            python -m camoufox fetch
+            python - <<'PY'
+          import os, runpy, sys, requests
+
+          token = os.environ.get("GITHUB_TOKEN", "")
+          if token:
+              _orig = requests.Session.request
+              def _authed(self, method, url, *args, **kwargs):
+                  if "api.github.com" in str(url):
+                      headers = dict(kwargs.get("headers") or {})
+                      headers.setdefault("Authorization", f"Bearer {token}")
+                      kwargs["headers"] = headers
+                  return _orig(self, method, url, *args, **kwargs)
+              requests.Session.request = _authed
+
+          sys.argv = ["camoufox", "fetch"]
+          runpy.run_module("camoufox", run_name="__main__")
+          PY
             python -m playwright install-deps firefox
           else
             pip install requests openpyxl patchright
