@@ -3,11 +3,12 @@
 HolidayCheck-Preistracker (GitHub Actions mit FRITZ!Box-VPN / optionalem Proxy & Lokal)
 
 Features dieser Version:
-- Patchright + echtes Google Chrome (kein Fake-User-Agent, kein Asset-Blocking)
+- Camoufox (Anti-Detect-Firefox mit echtem Windows-Fingerabdruck & Humanize-Mausbewegung)
+  als Standard-Engine gegen Akamai-400-Sperren auf Linux-Servern (Chrome/Patchright weiter wählbar)
+- Verbessertes Warmup mit echten Maus-/Scroll-Signalen, Usercentrics-Banner & _abck-Diagnose
 - Live-Preis-Check: wartet auf Abschluss von "wir kontaktieren den Veranstalter"
   und wertet nur die aktuellste API-Antwort aus (keine Phantom-/Cache-Preise)
 - 3-Paket-Aufteilung (--chunk 1/3, 2/3, 3/3, 1/2, 2/2 oder all) gegen Akamais IP-Limit
-- Gecachtes Chrome-Profil + Weiternutzung des offenen Tabs (schont die Session)
 - Automatische /hi/ -> /ho/ Umwandlung & sofortige Info-Redirect-Erkennung
 - Automatische Stammdaten-Ergänzung (Region, Ort, Sterne, Tags, Bild, RU-Fokus)
 - Optionaler HTTP/SOCKS-Proxy via Umgebungsvariable PROXY_URL (leer = direkt/VPN)
@@ -36,6 +37,7 @@ WEBHOOK_URL = (os.getenv("WEBHOOK_URL") or "").strip()
 WEBHOOK_TOKEN = (os.getenv("WEBHOOK_TOKEN") or "123456789").strip()
 PROXY_URL = (os.getenv("PROXY_URL") or "").strip()
 
+BROWSER_ENGINE = (os.getenv("BROWSER_ENGINE") or "camoufox").strip().lower()
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "chrome").strip()
 API_HINT = os.getenv("API_HINT", "all-offers-service")
 
@@ -46,7 +48,7 @@ SEARCH_QUERY = "?_offer=adults:2,airport:~FMO,departureDate:2027-06-14,duration:
 MIN_OK, MAX_OK = 1000, 20000
 PAUSE_HOTEL = (4.5, 8.0)               # ruhiges Tempo pro Hotel
 PAUSE_BATCH = (45, 70)                 # reine Abkühlpause alle 25 Hotels (Session & Tab bleiben offen)
-BLOCK_COOLDOWNS = (90, 160, 240)       # gestaffelte Pause bei echtem Block
+BLOCK_COOLDOWNS = (75, 140, 210)       # gestaffelte Pause bei echtem Block
 MAX_CONSECUTIVE_FAILS = 3              # sauberer Abbruch zur IP-Schonung
 WAIT_FOR_API_S = 40
 LIVE_CHECK_WAIT_S = 15                 # max. Wartezeit auf Live-Prüfung beim Veranstalter
@@ -443,28 +445,23 @@ def build_details(base: str, rating: str, rec: str, count: str) -> str:
 
 
 # ------------------------------ Browser --------------------------------------
-def get_sync_playwright():
-    try:
-        from patchright.sync_api import sync_playwright
-        print("Browser-Engine: Patchright (Stealth aktiv)")
-        return sync_playwright
-    except ImportError:
-        from playwright.sync_api import sync_playwright
-        print("WARNUNG: Patchright nicht installiert (Fallback auf Playwright).")
-        return sync_playwright
-
-
 def click_consent_if_present(page) -> bool:
+    selectors = [
+        'button[data-testid="uc-accept-all-button"]',
+        'button:has-text("Alle akzeptieren")',
+        'button:has-text("Akzeptieren")',
+        'button:has-text("Zustimmen")',
+        'button:has-text("Einverstanden")',
+    ]
     for frame in page.frames:
-        try:
-            btn = frame.locator(
-                'button:has-text("Alle akzeptieren"), button:has-text("Akzeptieren"), button:has-text("Zustimmen"), button:has-text("Einverstanden")'
-            ).first
-            if btn.is_visible(timeout=1500):
-                btn.click(timeout=2500)
-                return True
-        except Exception:
-            pass
+        for sel in selectors:
+            try:
+                btn = frame.locator(sel).first
+                if btn.is_visible(timeout=800):
+                    btn.click(timeout=2500)
+                    return True
+            except Exception:
+                pass
     return False
 
 
@@ -473,78 +470,171 @@ def reset_profile() -> None:
     shutil.rmtree(PROFILE_DIR, ignore_errors=True)
 
 
-def open_context(p, show: bool):
-    existed = PROFILE_DIR.exists() and any(PROFILE_DIR.iterdir())
-    PROFILE_DIR.mkdir(exist_ok=True)
-    args = ["--lang=de-DE"]
-    if sys.platform != "win32":
-        args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1920,1080"])
+class BrowserSession:
+    """Kapselt Camoufox (Standard) und Patchright/Chrome mit einheitlicher Start-/Close-Logik."""
 
-    base_kwargs = {
-        "headless": not show,
-        "no_viewport": True,
-        "args": args,
-    }
-    proxy_cfg = parse_proxy(PROXY_URL)
-    if proxy_cfg:
-        base_kwargs["proxy"] = proxy_cfg
+    def __init__(self, engine: str, show: bool):
+        self.engine = (engine or "camoufox").strip().lower()
+        self.show = show
+        self._cm = None
+        self._pw_cm = None
+        self._browser = None
+        self.ctx = None
 
-    channels = []
-    if BROWSER_CHANNEL and BROWSER_CHANNEL != "chromium":
-        channels.append(BROWSER_CHANNEL)
-    if "chrome" not in channels:
-        channels.append("chrome")
-    if sys.platform == "win32" and "msedge" not in channels:
-        channels.append("msedge")
-    channels.append(None)
+    def start(self):
+        proxy_cfg = parse_proxy(PROXY_URL)
+        proxy_info = f", Proxy: {proxy_cfg['server']}" if proxy_cfg else ""
 
-    last_err = None
-    for ch in channels:
-        kwargs = dict(base_kwargs)
-        if ch:
-            kwargs["channel"] = ch
+        if self.engine == "camoufox":
+            try:
+                from camoufox.sync_api import Camoufox
+                cf_kwargs = {
+                    "headless": not self.show,
+                    "os": "windows",
+                    "humanize": True,
+                    "locale": "de-DE",
+                }
+                if proxy_cfg:
+                    cf_kwargs["proxy"] = proxy_cfg
+                self._cm = Camoufox(**cf_kwargs)
+                self._browser = self._cm.__enter__()
+                self.ctx = self._browser.new_context(no_viewport=True, timezone_id="Europe/Berlin")
+                print(f"Browser-Engine: Camoufox (Anti-Detect Firefox / Windows-Profil{proxy_info})")
+                return self.ctx
+            except ImportError:
+                print("WARNUNG: Camoufox nicht installiert – Fallback auf Patchright/Chrome.")
+                self.engine = "chrome"
+
         try:
-            ctx = p.chromium.launch_persistent_context(str(PROFILE_DIR), **kwargs)
-            proxy_info = f", Proxy: {proxy_cfg['server']}" if proxy_cfg else ""
-            print(f"Browser-Kanal: {ch or 'chromium'} (Profil: {'gecacht' if existed else 'frisch'}{proxy_info})")
-            return ctx
-        except Exception as e:
-            last_err = e
-    raise last_err
+            from patchright.sync_api import sync_playwright
+            print("Browser-Engine: Patchright (Stealth aktiv)")
+        except ImportError:
+            from playwright.sync_api import sync_playwright
+            print("WARNUNG: Patchright nicht installiert (Fallback auf Playwright).")
+
+        existed = PROFILE_DIR.exists() and any(PROFILE_DIR.iterdir())
+        PROFILE_DIR.mkdir(exist_ok=True)
+        args = ["--lang=de-DE"]
+        if sys.platform != "win32":
+            args.extend(["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1920,1080"])
+
+        base_kwargs = {
+            "headless": not self.show,
+            "no_viewport": True,
+            "args": args,
+        }
+        if proxy_cfg:
+            base_kwargs["proxy"] = proxy_cfg
+
+        channels = []
+        if BROWSER_CHANNEL and BROWSER_CHANNEL != "chromium":
+            channels.append(BROWSER_CHANNEL)
+        if "chrome" not in channels:
+            channels.append("chrome")
+        if sys.platform == "win32" and "msedge" not in channels:
+            channels.append("msedge")
+        channels.append(None)
+
+        self._pw_cm = sync_playwright()
+        p = self._pw_cm.__enter__()
+        last_err = None
+        for ch in channels:
+            kwargs = dict(base_kwargs)
+            if ch:
+                kwargs["channel"] = ch
+            try:
+                self.ctx = p.chromium.launch_persistent_context(str(PROFILE_DIR), **kwargs)
+                print(f"Browser-Kanal: {ch or 'chromium'} (Profil: {'gecacht' if existed else 'frisch'}{proxy_info})")
+                return self.ctx
+            except Exception as e:
+                last_err = e
+        self.close()
+        raise last_err
+
+    def close(self):
+        if self.ctx is not None:
+            try:
+                self.ctx.close()
+            except Exception:
+                pass
+            self.ctx = None
+        if self._cm is not None:
+            try:
+                self._cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._cm = None
+            self._browser = None
+        if self._pw_cm is not None:
+            try:
+                self._pw_cm.__exit__(None, None, None)
+            except Exception:
+                pass
+            self._pw_cm = None
+
+
+def describe_abck(ctx) -> str:
+    """Gibt den Validierungsstatus des Akamai-_abck-Cookies für die Diagnose aus (ohne Geheimdaten)."""
+    try:
+        cookies = ctx.cookies(["https://www.holidaycheck.de"])
+        for c in cookies:
+            if c.get("name") == "_abck":
+                val = c.get("value") or ""
+                if "~0~" in val:
+                    return "valid (~0~)"
+                if "~-1~" in val:
+                    return "unvalidated (~-1~)"
+                return "vorhanden (sonstig)"
+        return "fehlt"
+    except Exception:
+        return "unbekannt"
 
 
 def warmup_session(ctx):
-    """Besucht die Startseite passiv (ohne synthetische Maus-Events) und gibt den aktiven Tab zurück."""
+    """Besucht holidaycheck.de mit natürlichen Maus-/Scroll-Signalen für valide Akamai-Cookies."""
     page = ctx.pages[0] if ctx.pages else ctx.new_page()
     try:
         print("Wärme HolidayCheck-Session auf ...")
-        resp = page.goto("https://www.holidaycheck.de/", wait_until="domcontentloaded", timeout=45_000)
+        try:
+            resp = page.goto("https://www.holidaycheck.de/", wait_until="load", timeout=45_000)
+        except Exception:
+            resp = page.goto("https://www.holidaycheck.de/", wait_until="domcontentloaded", timeout=45_000)
         status = resp.status if resp is not None else None
+        page.wait_for_timeout(2000)
+
+        # Kurze natürliche Bewegung & Scroll für Akamai-Sensordaten
+        try:
+            page.mouse.move(random.randint(300, 750), random.randint(220, 460))
+            page.wait_for_timeout(random.randint(500, 900))
+            page.mouse.wheel(0, random.randint(150, 320))
+            page.wait_for_timeout(random.randint(600, 1100))
+            page.mouse.move(random.randint(450, 950), random.randint(260, 560))
+        except Exception:
+            pass
+
         for _ in range(3):
-            page.wait_for_timeout(1800)
             if click_consent_if_present(page):
                 print("   ↳ Cookie-Banner akzeptiert")
-                page.wait_for_timeout(1500)
+                page.wait_for_timeout(2000)
                 break
-        print(f"   ↳ Warmup fertig (HTTP={status})")
+            page.wait_for_timeout(1200)
+
+        page.wait_for_timeout(2000)
+        print(f"   ↳ Warmup fertig (HTTP={status}, _abck={describe_abck(ctx)})")
     except Exception as e:
         print(f"   ↳ Warmup-Hinweis: {type(e).__name__}")
     return page
 
 
-def rotate_browser(p, ctx, show: bool, wait_s: float, reason: str):
+def rotate_browser(session: BrowserSession, wait_s: float, reason: str):
     """Schließt Browser, löscht Profil, wartet ab und startet eine frische Session."""
     print(f"   ↳ {reason} ({wait_s:.0f}s Pause + frisches Profil) ...", flush=True)
-    if ctx is not None:
-        try:
-            ctx.close()
-        except Exception:
-            pass
+    session.close()
     reset_profile()
     time.sleep(wait_s)
-    new_ctx = open_context(p, show)
-    new_page = warmup_session(new_ctx)
-    return new_ctx, new_page
+    ctx = session.start()
+    page = warmup_session(ctx)
+    return ctx, page
 
 
 def wait_for_live_offer_check(page) -> None:
@@ -823,27 +913,29 @@ def verify_webhook_and_push_images(hotels: list[dict]) -> bool:
 
 
 # ------------------------------ Modi -----------------------------------------
-def mode_setup():
-    sync_playwright = get_sync_playwright()
-    with sync_playwright() as p:
-        ctx = open_context(p, show=True)
+def mode_setup(engine: str):
+    session = BrowserSession(engine, show=True)
+    try:
+        ctx = session.start()
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
         page.goto("https://www.holidaycheck.de/", timeout=60_000)
         input("Cookie-Banner bestätigen. Dann hier ENTER drücken ... ")
-        ctx.close()
+    finally:
+        session.close()
 
 
-def mode_probe(hotels, show: bool):
-    sync_playwright = get_sync_playwright()
+def mode_probe(hotels, show: bool, engine: str):
     h = hotels[0]
     print(f"PROBE mit: {h['name']}\n{h['scrape_url']}\n")
-    with sync_playwright() as p:
-        ctx = open_context(p, show)
+    session = BrowserSession(engine, show=show)
+    try:
+        ctx = session.start()
         page = warmup_session(ctx)
         payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
             page, h["scrape_url"], need_meta=True
         )
-        ctx.close()
+    finally:
+        session.close()
     print(f"Blockiert: {blocked} ({block_reason}) | Info-Redirect: {redirected_to_info}")
     print(f"Gesehene APIs ({len(seen)}): {seen[:10]}")
     print(f"Bewertung: {rating} / 6 | {rec}% | {count} Reviews")
@@ -856,14 +948,12 @@ def mode_probe(hotels, show: bool):
     print(f"Rohdaten gespeichert: {out} ({len(payloads)} API-Antworten)")
 
 
-def mode_run(hotels, show: bool, chunk_label: str = "all") -> int:
-    sync_playwright = get_sync_playwright()
-
+def mode_run(hotels, show: bool, engine: str, chunk_label: str = "all") -> int:
     if not verify_webhook_and_push_images(hotels):
         print("ABBRUCH VOR START: Bitte Google Apps Script als 'Neue Version' bereitstellen!")
         return 2
 
-    print(f"Starte Lauf (Paket: {chunk_label}, {len(hotels)} Hotels)\n")
+    print(f"Starte Lauf (Paket: {chunk_label}, {len(hotels)} Hotels, Engine: {engine})\n")
     ts = berlin_now().strftime("%Y-%m-%d %H:%M")
     buffer: list = []
     updates_buffer: list = []
@@ -873,124 +963,121 @@ def mode_run(hotels, show: bool, chunk_label: str = "all") -> int:
     aborted = False
     post_ok = True
 
-    with sync_playwright() as p:
-        ctx = open_context(p, show)
+    session = BrowserSession(engine, show=show)
+    try:
+        ctx = session.start()
         page = warmup_session(ctx)
-        try:
-            for i, h in enumerate(hotels, 1):
-                name = h["name"]
-                scrape_url = h["scrape_url"]
-                need_meta = h["need_page_meta"]
+        for i, h in enumerate(hotels, 1):
+            name = h["name"]
+            scrape_url = h["scrape_url"]
+            need_meta = h["need_page_meta"]
 
-                print(f"[{i}/{len(hotels)}] {name} ... ", end="", flush=True)
-                price, details, status = None, "", ""
-                payloads, blocked, block_reason, redirected_to_info, seen = [], False, "", False, []
-                rating = rec = count = ""
-                meta = {}
+            print(f"[{i}/{len(hotels)}] {name} ... ", end="", flush=True)
+            price, details, status = None, "", ""
+            payloads, blocked, block_reason, redirected_to_info, seen = [], False, "", False, []
+            rating = rec = count = ""
+            meta = {}
 
-                for attempt in (1, 2):
-                    try:
-                        payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
-                            page, scrape_url, need_meta=need_meta
-                        )
-                        price, details = extract_price(payloads)
-                        status = ""
-                        if price is not None:
-                            block_level = 0
-                            break
-                        if redirected_to_info:
-                            break
-                        if blocked:
-                            if attempt == 1:
-                                wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
-                                block_level += 1
-                                print("")
-                                if block_level == 1:
-                                    print(f"   ↳ Block erkannt ({block_reason or 'unbekannt'}) – kühle {wait_s}s ab (Profil bleibt) ...", flush=True)
-                                    time.sleep(wait_s)
-                                else:
-                                    ctx, page = rotate_browser(
-                                        p, ctx, show, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})"
-                                    )
-                                print(f"   ↳ Wiederhole [{i}/{len(hotels)}] {name} ... ", end="", flush=True)
+            for attempt in (1, 2):
+                try:
+                    payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
+                        page, scrape_url, need_meta=need_meta
+                    )
+                    price, details = extract_price(payloads)
+                    status = ""
+                    if price is not None:
+                        block_level = 0
+                        break
+                    if redirected_to_info:
+                        break
+                    if blocked:
+                        if attempt == 1:
+                            wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
+                            block_level += 1
+                            print("")
+                            if block_level == 1:
+                                print(f"   ↳ Block erkannt ({block_reason or 'unbekannt'}) – kühle {wait_s}s ab (Profil bleibt) ...", flush=True)
+                                time.sleep(wait_s)
                             else:
-                                break
-                        elif attempt == 1:
-                            time.sleep(random.uniform(3, 5))
-                    except Exception as e:
-                        payloads, blocked, block_reason, redirected_to_info = [], False, "", False
-                        err_msg = str(e).splitlines()[0][:80] if str(e) else ""
-                        status = f"error:{type(e).__name__}({err_msg})"
-                        print("")
-                        ctx, page = rotate_browser(
-                            p, ctx, show, random.uniform(10, 15), f"Browser-Neustart nach {type(e).__name__}"
-                        )
+                                ctx, page = rotate_browser(
+                                    session, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})"
+                                )
+                            print(f"   ↳ Wiederhole [{i}/{len(hotels)}] {name} ... ", end="", flush=True)
+                        else:
+                            break
+                    elif attempt == 1:
+                        time.sleep(random.uniform(3, 5))
+                except Exception as e:
+                    payloads, blocked, block_reason, redirected_to_info = [], False, "", False
+                    err_msg = str(e).splitlines()[0][:80] if str(e) else ""
+                    status = f"error:{type(e).__name__}({err_msg})"
+                    print("")
+                    ctx, page = rotate_browser(
+                        session, random.uniform(10, 15), f"Browser-Neustart nach {type(e).__name__}"
+                    )
 
-                upd = dict(h["auto_update"])
-                if not h["has_name"] and meta.get("name"):
-                    name = meta["name"]
+            upd = dict(h["auto_update"])
+            if not h["has_name"] and meta.get("name"):
+                name = meta["name"]
+                upd["name"] = name
+            if not h["has_region"] and meta.get("region"):
+                upd["region"] = meta["region"]
+            if not h["has_ort"] and meta.get("ort"):
+                upd["ort"] = meta["ort"]
+            if not h["has_stars"] and meta.get("stars"):
+                upd["stars"] = meta["stars"]
+            if not h["has_tags"] and meta.get("tags"):
+                upd["tags"] = meta["tags"]
+            if "image" not in upd and meta.get("og_image"):
+                upd["image"] = meta["og_image"]
+
+            if not h["has_ru_focus"]:
+                if any(chain in name.lower() for chain in RU_CHAINS):
+                    upd["ru_focus"] = "TRUE"
+
+            if upd:
+                upd["url"] = h["raw_url"]
+                if not upd.get("name"):
                     upd["name"] = name
-                if not h["has_region"] and meta.get("region"):
-                    upd["region"] = meta["region"]
-                if not h["has_ort"] and meta.get("ort"):
-                    upd["ort"] = meta["ort"]
-                if not h["has_stars"] and meta.get("stars"):
-                    upd["stars"] = meta["stars"]
-                if not h["has_tags"] and meta.get("tags"):
-                    upd["tags"] = meta["tags"]
-                if "image" not in upd and meta.get("og_image"):
-                    upd["image"] = meta["og_image"]
+                updates_buffer.append(upd)
 
-                if not h["has_ru_focus"]:
-                    if any(chain in name.lower() for chain in RU_CHAINS):
-                        upd["ru_focus"] = "TRUE"
+            if price is not None:
+                row = [ts, name, price, build_details(details, rating, rec, count)]
+                stats["ok"] += 1
+                consecutive = 0
+                print(f"{price:.2f} EUR")
+            else:
+                status = status or classify_failure(payloads, blocked, redirected_to_info)
+                row = [ts, name, "", build_details(f"status={status}", rating, rec, count)]
+                stats[status.split(":")[0]] += 1
+                consecutive = 0 if status == "no_offer" else consecutive + 1
+                reason_info = f" ({block_reason})" if block_reason else (" (info-redirect)" if redirected_to_info else "")
+                print(f"{status}{reason_info}")
+                if consecutive == 1 and status in ("no_response", "blocked"):
+                    print("   ↳ DEBUG gesehen:", seen[:6])
 
-                if upd:
-                    upd["url"] = h["raw_url"]
-                    if not upd.get("name"):
-                        upd["name"] = name
-                    updates_buffer.append(upd)
+            append_backup([row])
+            buffer.append(row)
 
-                if price is not None:
-                    row = [ts, name, price, build_details(details, rating, rec, count)]
-                    stats["ok"] += 1
-                    consecutive = 0
-                    print(f"{price:.2f} EUR")
-                else:
-                    status = status or classify_failure(payloads, blocked, redirected_to_info)
-                    row = [ts, name, "", build_details(f"status={status}", rating, rec, count)]
-                    stats[status.split(":")[0]] += 1
-                    consecutive = 0 if status == "no_offer" else consecutive + 1
-                    reason_info = f" ({block_reason})" if block_reason else (" (info-redirect)" if redirected_to_info else "")
-                    print(f"{status}{reason_info}")
-                    if consecutive == 1 and status in ("no_response", "blocked"):
-                        print("   ↳ DEBUG gesehen:", seen[:6])
+            if consecutive >= MAX_CONSECUTIVE_FAILS:
+                print(f"\nAbbruch: {consecutive} Fehlschläge in Folge (IP-Schonung)")
+                aborted = True
+                break
 
-                append_backup([row])
-                buffer.append(row)
+            if i % FLUSH_EVERY == 0:
+                post_ok = flush_rows(buffer, updates_buffer) and post_ok
+                if i < len(hotels) and not blocked:
+                    batch_wait = random.uniform(*PAUSE_BATCH)
+                    print(f"   ↳ Geplante Pause nach {i} Hotels ({batch_wait:.0f}s, Session & Tab bleiben aktiv) ...", flush=True)
+                    time.sleep(batch_wait)
 
-                if consecutive >= MAX_CONSECUTIVE_FAILS:
-                    print(f"\nAbbruch: {consecutive} Fehlschläge in Folge (IP-Schonung)")
-                    aborted = True
-                    break
-
-                if i % FLUSH_EVERY == 0:
-                    post_ok = flush_rows(buffer, updates_buffer) and post_ok
-                    if i < len(hotels) and not blocked:
-                        batch_wait = random.uniform(*PAUSE_BATCH)
-                        print(f"   ↳ Geplante Pause nach {i} Hotels ({batch_wait:.0f}s, Session & Tab bleiben aktiv) ...", flush=True)
-                        time.sleep(batch_wait)
-
-                if blocked and consecutive > 0:
-                    wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
-                    ctx, page = rotate_browser(p, ctx, show, wait_s, "Abkühlpause vor nächstem Hotel")
-                elif i % FLUSH_EVERY != 0:
-                    time.sleep(random.uniform(*PAUSE_HOTEL))
-        finally:
-            try:
-                ctx.close()
-            except Exception:
-                pass
+            if blocked and consecutive > 0:
+                wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
+                ctx, page = rotate_browser(session, wait_s, "Abkühlpause vor nächstem Hotel")
+            elif i % FLUSH_EVERY != 0:
+                time.sleep(random.uniform(*PAUSE_HOTEL))
+    finally:
+        session.close()
 
     post_ok = flush_rows(buffer, updates_buffer) and post_ok
     print("\nZusammenfassung:", dict(stats))
@@ -1009,10 +1096,11 @@ def main() -> int:
     ap.add_argument("--show", action="store_true")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--chunk", type=str, default="all", help="Teilbereich, z. B. 1/3, 2/3, 3/3, 1/2, 2/2 oder all")
+    ap.add_argument("--engine", type=str, default=BROWSER_ENGINE, help="Browser-Engine: camoufox oder chrome")
     args, _ = ap.parse_known_args()
 
     if args.setup:
-        return mode_setup() or 0
+        return mode_setup(args.engine) or 0
     hotels = load_hotels(None)
     total_all = len(hotels)
     hotels, start_idx, end_idx = slice_chunk(hotels, args.chunk)
@@ -1021,9 +1109,9 @@ def main() -> int:
     if not hotels:
         return 1
     if args.probe:
-        return mode_probe(hotels, args.show) or 0
+        return mode_probe(hotels, args.show, args.engine) or 0
     chunk_label = f"{args.chunk} (Hotels {start_idx}-{end_idx} von {total_all})" if args.chunk.lower() != "all" else f"all ({total_all})"
-    return mode_run(hotels, args.show, chunk_label=chunk_label)
+    return mode_run(hotels, args.show, args.engine, chunk_label=chunk_label)
 
 
 if __name__ == "__main__":
