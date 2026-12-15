@@ -9,6 +9,8 @@ Features dieser Version:
 - Live-Preis-Check: wartet auf Abschluss der Veranstalter-Prüfung und liest den tatsächlich
   buchbaren Live-Preis direkt aus den Angebotskarten ("Zur Buchung") statt aus ungeprüften
   API-Cache-Lockpreisen
+- Ignoriert durchgestrichene Streichpreise (z. B. Frühbucher-UVP) und validiert
+  Cashback-Karten über Endpreis + Cashback = regulärer Gesamtpreis
 - Paket-Aufteilung (--chunk 1/7 bis 7/7 oder all) + gemeinsamer RUN_TIMESTAMP für Gesamt-Scans
 - Automatische /hi/ -> /ho/ Umwandlung & sofortige Info-Redirect-Erkennung
 - Automatische Stammdaten-Ergänzung (Region, Ort, Sterne, Tags, Bild, RU-Fokus)
@@ -437,8 +439,8 @@ def extract_live_dom_price(page) -> tuple[float | None, str, bool]:
     """
     Liest die live geprüften, tatsächlich buchbaren Preise direkt aus den fertigen
     Angebotskarten ("Zur Buchung") auf der gerenderten HolidayCheck-Seite.
-    Verhindert, dass ungeprüfte API-Cache-Lockpreise (vacancyCheckState=NEEDED)
-    gespeichert werden.
+    Ignoriert durchgestrichene Streichpreise (z. B. Frühbucher-UVP) und prüft
+    bei Cashback-Angeboten den Zusammenhang Endpreis + Cashback = Bruttopreis.
     """
     try:
         res = page.evaluate(
@@ -449,8 +451,33 @@ def extract_live_dom_price(page) -> tuple[float | None, str, bool]:
                     if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
                         return false;
                     }
+                    if (style.display === 'contents') return true;
                     const rect = el.getBoundingClientRect();
                     return rect.width > 0 && rect.height > 0;
+                };
+
+                const isStrikethroughEl = (el) => {
+                    const tag = (el.tagName || '').toUpperCase();
+                    if (tag === 'S' || tag === 'DEL' || tag === 'STRIKE') return true;
+                    const st = window.getComputedStyle(el);
+                    const td = (st.textDecorationLine || st.textDecoration || '').toLowerCase();
+                    return td.includes('line-through');
+                };
+
+                const extractCleanText = (node) => {
+                    if (!node) return '';
+                    if (node.nodeType === 3) return node.nodeValue || '';
+                    if (node.nodeType !== 1) return '';
+                    if (!isVisible(node) || isStrikethroughEl(node)) return '';
+                    const tag = (node.tagName || '').toUpperCase();
+                    if (tag === 'BR') return '\n';
+                    const st = window.getComputedStyle(node);
+                    const isBlock = /^(block|flex|grid|table|table-row|list-item)$/i.test(st.display || '');
+                    let out = '';
+                    for (const child of node.childNodes) {
+                        out += extractCleanText(child);
+                    }
+                    return isBlock ? `\n${out}\n` : out;
                 };
 
                 const parseEuroMatches = (line) => {
@@ -507,9 +534,17 @@ def extract_live_dom_price(page) -> tuple[float | None, str, bool]:
                         continue;
                     }
 
-                    const blockText = priceBlock.innerText || '';
-                    const hasCashback = /cashback/i.test(blockText);
-                    const lines = blockText.split('\n').map(l => l.trim()).filter(Boolean);
+                    const cleanText = extractCleanText(priceBlock);
+                    const hasCashback = /cashback/i.test(cleanText);
+                    const cbMatch =
+                        cleanText.match(/-\s*cashback\s+(\d+(?:[.,]\d+)?)\s*€/i) ||
+                        cleanText.match(/(\d+(?:[.,]\d+)?)\s*€\s*cashback/i) ||
+                        cleanText.match(/cashback\s*(?:von|:)?\s*(\d+(?:[.,]\d+)?)\s*€/i);
+                    const cashbackAmt = cbMatch
+                        ? parseFloat(cbMatch[1].replace(/\./g, '').replace(',', '.'))
+                        : null;
+
+                    const lines = cleanText.split('\n').map(l => l.trim()).filter(Boolean);
                     const prices = [];
 
                     for (const line of lines) {
@@ -522,8 +557,15 @@ def extract_live_dom_price(page) -> tuple[float | None, str, bool]:
                     }
 
                     if (prices.length === 0) continue;
-                    const gross = Math.max(...prices);
                     const net = Math.min(...prices);
+                    let gross = Math.max(...prices);
+                    if (hasCashback && Number.isFinite(cashbackAmt)) {
+                        const matchedGross = prices.find(p => Math.abs(p - (net + cashbackAmt)) <= 1.5);
+                        if (matchedGross !== undefined) {
+                            gross = matchedGross;
+                        }
+                    }
+
                     const chosen = (hasCashback && !useCashback) ? gross : net;
                     cards.push({ chosen, gross, net, hasCashback });
                 }
