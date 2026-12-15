@@ -7,7 +7,7 @@ Features dieser Version:
   als Standard-Engine gegen Akamai-400-Sperren auf Linux-Servern (Chrome/Patchright weiter wählbar)
 - Verbessertes Warmup mit echten Maus-/Scroll-Signalen, Usercentrics-Banner & _abck-Diagnose
 - Live-Preis-Check: wartet auf Abschluss von "wir kontaktieren den Veranstalter"
-  und wertet nur die aktuellste API-Antwort aus (keine Phantom-/Cache-Preise)
+  und liest die live geprüften Angebotskarten direkt aus der Seite aus (keine unbestätigten KISS-Cache-Preise)
 - Paket-Aufteilung (--chunk 1/7 bis 7/7 oder all) + gemeinsamer RUN_TIMESTAMP für Gesamt-Scans
 - Automatische /hi/ -> /ho/ Umwandlung & sofortige Info-Redirect-Erkennung
 - Automatische Stammdaten-Ergänzung (Region, Ort, Sterne, Tags, Bild, RU-Fokus)
@@ -41,6 +41,10 @@ BROWSER_ENGINE = (os.getenv("BROWSER_ENGINE") or "camoufox").strip().lower()
 BROWSER_CHANNEL = os.getenv("BROWSER_CHANNEL", "chrome").strip()
 API_HINT = os.getenv("API_HINT", "all-offers-service")
 
+# False = regulärer Gesamtpreis vor Cashback (z. B. 2.080 €)
+# True  = effektiver Gesamtpreis nach Abzug von Cashback (z. B. 1.965 €)
+USE_CASHBACK_PRICE = False
+
 # EXAKTE SUCHPARAMETER (14.06.2027 - 28.06.2027, 7 Tage, Abflug FMO, 2 Erw.)
 SEARCH_QUERY = "?_offer=adults:2,airport:~FMO,departureDate:2027-06-14,duration:7,returnDate:2027-06-28,rooms:a-a"
 # -----------------------------------------------------------------------------
@@ -51,7 +55,7 @@ PAUSE_BATCH = (45, 70)                 # reine Abkühlpause alle 25 Hotels (Sess
 BLOCK_COOLDOWNS = (75, 140, 210)       # gestaffelte Pause bei echtem Block
 MAX_CONSECUTIVE_FAILS = 3              # sauberer Abbruch zur IP-Schonung
 WAIT_FOR_API_S = 40
-LIVE_CHECK_WAIT_S = 15                 # max. Wartezeit auf Live-Prüfung beim Veranstalter
+LIVE_CHECK_WAIT_S = 20                 # max. Wartezeit auf Live-Prüfung beim Veranstalter
 FLUSH_EVERY = 25
 POST_CHUNK = 100
 
@@ -237,12 +241,12 @@ def normalize_offer_url(raw_url: str) -> str:
 
 
 def slice_chunk(hotels: list[dict], chunk_str: str) -> tuple[list[dict], int, int]:
-    """Teilt die Hotelliste lückenlos in gleichmäßige Pakete (z. B. '1/3', '2/3', '3/3', 'all')."""
+    """Teilt die Hotelliste lückenlos in gleichmäßige Pakete (z. B. '1/7'..'7/7' oder 'all')."""
     s = (chunk_str or "").strip().lower()
     if not s or s == "all":
         return hotels, 1, len(hotels)
     if "/" not in s:
-        raise ValueError(f"Ungültiges Chunk-Format '{chunk_str}' (erwartet z. B. 1/3, 2/3, 3/3 oder all)")
+        raise ValueError(f"Ungültiges Chunk-Format '{chunk_str}' (erwartet z. B. 1/7 .. 7/7 oder all)")
     part_s, total_s = s.split("/", 1)
     part, total = int(part_s), int(total_s)
     if not (1 <= part <= total):
@@ -373,8 +377,81 @@ def to_number(v):
     return None
 
 
+def extract_dom_offers(page) -> list[dict]:
+    """Liest die live geprüften Angebotskarten ('Zur Buchung') direkt aus der gerenderten Seite aus."""
+    try:
+        raw_cards = page.evaluate(r"""() => {
+            const results = [];
+            const seenCards = new Set();
+            const candidates = Array.from(document.querySelectorAll('a, button'));
+            for (const el of candidates) {
+                const label = (el.innerText || '').trim();
+                if (!/zur buchung/i.test(label)) continue;
+
+                let card = el.parentElement;
+                for (let depth = 0; depth < 8 && card; depth++) {
+                    const txt = card.innerText || '';
+                    const bookingMatches = txt.match(/zur buchung/gi) || [];
+                    if (bookingMatches.length === 1 && /€/.test(txt)) {
+                        break;
+                    }
+                    card = card.parentElement;
+                }
+                if (!card || seenCards.has(card)) continue;
+                const txt = card.innerText || '';
+                const bookingMatches = txt.match(/zur buchung/gi) || [];
+                if (bookingMatches.length !== 1) continue;
+                seenCards.add(card);
+
+                const matches = Array.from(txt.matchAll(/(\d{1,3}(?:\.\d{3})*(?:,\d{2})?)\s*€/g)).map(m => m[1]);
+                results.push({ text: txt.slice(0, 600), amounts: matches });
+            }
+            return results;
+        }""")
+    except Exception:
+        return []
+
+    parsed_cards = []
+    for c in raw_cards or []:
+        txt = c.get("text") or ""
+        if RECALC_TEXT_RE.search(txt) or re.search(r"nicht mehr verfügbar|ausgebucht", txt, re.I):
+            continue
+        vals = []
+        for raw_amt in c.get("amounts") or []:
+            v = to_number(raw_amt)
+            if v is not None and MIN_OK <= v <= MAX_OK:
+                vals.append(v)
+        if vals:
+            parsed_cards.append({
+                "regular": max(vals),
+                "after_cashback": min(vals),
+            })
+    return parsed_cards
+
+
+def select_best_price(dom_offers: list[dict], payloads: list) -> tuple[float | None, str]:
+    """Bevorzugt die live geprüften Angebotskarten der Webseite; API dient als Fallback."""
+    if dom_offers:
+        if USE_CASHBACK_PRICE:
+            best = min(dom_offers, key=lambda c: c["after_cashback"])
+            price = best["after_cashback"]
+            src = "dom=live_cb"
+            if best["regular"] > price:
+                src += f"|before_cb={best['regular']:.2f}"
+            return price, src
+        else:
+            best = min(dom_offers, key=lambda c: c["regular"])
+            price = best["regular"]
+            src = "dom=live"
+            if best["after_cashback"] < price:
+                src += f"|after_cb={best['after_cashback']:.2f}"
+            return price, src
+
+    return extract_price(payloads)
+
+
 def extract_price(payloads: list) -> tuple[float | None, str]:
-    """Wertet nur die neueste API-Antwort nach der Live-Prüfung aus (verwirft Cache-/Phantompreise)."""
+    """Fallback auf die API-Antwort (bevorzugt Angebote ohne unbestätigten Cache-Status)."""
     for data in reversed(payloads):
         if not isinstance(data, dict):
             continue
@@ -387,9 +464,12 @@ def extract_price(payloads: list) -> tuple[float | None, str]:
         if len(offers) == 0:
             return None, ""
 
+        verified = [o for o in offers if isinstance(o, dict) and o.get("vacancyCheckState") != "NEEDED"]
+        pool = verified if verified else offers
+
         best_price = None
         best_source = ""
-        for offer in offers:
+        for offer in pool:
             if not isinstance(offer, dict):
                 continue
             val, src = None, ""
@@ -602,7 +682,6 @@ def warmup_session(ctx):
         status = resp.status if resp is not None else None
         page.wait_for_timeout(2000)
 
-        # Kurze natürliche Bewegung & Scroll für Akamai-Sensordaten
         try:
             page.mouse.move(random.randint(300, 750), random.randint(220, 460))
             page.wait_for_timeout(random.randint(500, 900))
@@ -626,493 +705,4 @@ def warmup_session(ctx):
     return page
 
 
-def rotate_browser(session: BrowserSession, wait_s: float, reason: str):
-    """Schließt Browser, löscht Profil, wartet ab und startet eine frische Session."""
-    print(f"   ↳ {reason} ({wait_s:.0f}s Pause + frisches Profil) ...", flush=True)
-    session.close()
-    reset_profile()
-    time.sleep(wait_s)
-    ctx = session.start()
-    page = warmup_session(ctx)
-    return ctx, page
-
-
-def wait_for_live_offer_check(page) -> None:
-    """Wartet, bis HolidayCheck die Live-Prüfung beim Veranstalter abgeschlossen hat."""
-    page.wait_for_timeout(1500)
-    t_live = time.time()
-    while time.time() - t_live < LIVE_CHECK_WAIT_S:
-        try:
-            txt = page.evaluate("() => document.body ? document.body.innerText.slice(0, 2500) : ''") or ""
-            if not RECALC_TEXT_RE.search(txt):
-                break
-        except Exception:
-            break
-        page.wait_for_timeout(750)
-    page.wait_for_timeout(1500)
-
-
-def _has_offers_payload(hits: list) -> bool:
-    for r in list(hits):
-        try:
-            data = r.json()
-            if isinstance(data, dict) and isinstance(data.get("data"), dict) and "offers" in data["data"]:
-                return True
-        except Exception:
-            pass
-    return False
-
-
-def fetch_offers(page, url: str, need_meta: bool = False):
-    hits, seen = [], []
-    api_blocked_status = None
-
-    def on_response(resp):
-        nonlocal api_blocked_status
-        try:
-            if resp.request.resource_type not in ("xhr", "fetch"):
-                return
-            ctype = (resp.headers.get("content-type") or "").lower()
-            if "json" in ctype or API_HINT in resp.url or "offer" in resp.url.lower():
-                seen.append((resp.status, resp.url))
-            if API_HINT in resp.url:
-                if resp.status == 200:
-                    hits.append(resp)
-                elif resp.status in (400, 403, 429):
-                    api_blocked_status = resp.status
-        except Exception:
-            pass
-
-    page.on("response", on_response)
-    blocked = False
-    block_reason = ""
-    redirected_to_info = False
-    meta = {}
-    try:
-        main = page.goto(url, wait_until="domcontentloaded", timeout=60_000, referer="https://www.holidaycheck.de/")
-        if main is not None and main.status in (400, 403, 429):
-            blocked = True
-            block_reason = f"page:{main.status}"
-
-        if not blocked and "/hi/" in (page.url or "") and "/ho/" not in (page.url or ""):
-            redirected_to_info = True
-
-        t0 = time.time()
-        clicked_consent = False
-        checked_block_text = False
-        got_offers_api = False
-        while not blocked and not redirected_to_info and (time.time() - t0 < WAIT_FOR_API_S):
-            if api_blocked_status is not None:
-                blocked = True
-                block_reason = f"api:{api_blocked_status}"
-                break
-            if hits and _has_offers_payload(hits):
-                got_offers_api = True
-                break
-            if not checked_block_text and not hits and (time.time() - t0) >= 2.5:
-                checked_block_text = True
-                try:
-                    txt = page.evaluate("() => document.body ? document.body.innerText.slice(0, 600) : ''") or ""
-                    if BLOCK_TEXT_RE.search(txt):
-                        blocked = True
-                        block_reason = "akamai-page"
-                        break
-                except Exception:
-                    pass
-            if not clicked_consent and not hits and (time.time() - t0) >= 4:
-                clicked_consent = True
-                click_consent_if_present(page)
-            page.wait_for_timeout(500)
-
-        if got_offers_api:
-            wait_for_live_offer_check(page)
-        elif not redirected_to_info and re.search(r"access denied|zugriff verweigert|robot|captcha", page.title() or "", re.I):
-            blocked = True
-            block_reason = block_reason or "title-block"
-
-        if not hits:
-            try:
-                body_preview = re.sub(
-                    r"\s+", " ", page.evaluate("() => document.body ? document.body.innerText : ''") or ""
-                )[:250]
-                if BLOCK_TEXT_RE.search(body_preview):
-                    blocked = True
-                    block_reason = block_reason or "akamai-page"
-            except Exception:
-                body_preview = ""
-            frame_urls = [f.url for f in page.frames if f.url and f.url != page.url][:3]
-            seen.insert(0, (
-                main.status if main else None,
-                f"URL={page.url} | TITLE={page.title()} | FRAMES={frame_urls} | TEXT={body_preview}",
-            ))
-
-        payloads = []
-        for r in list(hits):
-            try:
-                payloads.append(r.json())
-            except Exception:
-                pass
-
-        rating, rec, count = "", "", ""
-        if not blocked:
-            try:
-                rating, rec, count = page.evaluate(r"""() => {
-                    let ratingText = "", recText = "", countText = "";
-                    const reviewBar = document.querySelector('[data-trackid="hotel-review-bar"]') || document.querySelector('.HotelReviewBar');
-                    if (reviewBar) {
-                        const text = reviewBar.innerText;
-                        const recMatch = text.match(/(\d{2,3})\s*%/);
-                        if (recMatch) recText = recMatch[1];
-                        const sunMatch = text.match(/([0-9][.,][0-9])\s*\/\s*6/);
-                        if (sunMatch) ratingText = sunMatch[1].replace(',', '.');
-                        const countMatch = text.match(/([\d.]+)\s*Bewertungen/i);
-                        if (countMatch) countText = countMatch[1].replace(/\./g, '');
-                    }
-                    return [ratingText, recText, countText];
-                }""")
-            except Exception:
-                pass
-
-        if need_meta and not blocked:
-            try:
-                raw_meta = page.evaluate(r"""() => {
-                    const h1 = document.querySelector('h1') ? document.querySelector('h1').innerText.trim() : '';
-                    const fullText = document.body ? document.body.innerText : '';
-                    let addressLine = '';
-                    const mapIdx = fullText.indexOf('Auf Karte anzeigen');
-                    if (mapIdx !== -1) {
-                        const chunk = fullText.substring(Math.max(0, mapIdx - 250), mapIdx).trim();
-                        const lines = chunk.split('\n').map(l => l.trim()).filter(Boolean);
-                        if (lines.length > 0) addressLine = lines[lines.length - 1];
-                    }
-                    let breadcrumbs = '';
-                    document.querySelectorAll('nav, [aria-label*="readcrumb"], [class*="breadcrumb"]').forEach(el => {
-                        breadcrumbs += ' ' + el.innerText;
-                    });
-                    let stars = '';
-                    let ogImage = '';
-                    const ogEl = document.querySelector('meta[property="og:image"]');
-                    if (ogEl) ogImage = ogEl.getAttribute('content') || '';
-                    document.querySelectorAll('script[type="application/ld+json"]').forEach(s => {
-                        try {
-                            const data = JSON.parse(s.innerText);
-                            const items = Array.isArray(data) ? data : [data];
-                            items.forEach(item => {
-                                if (item.starRating && item.starRating.ratingValue) stars = String(item.starRating.ratingValue);
-                                if (item.address) addressLine += ' ' + JSON.stringify(item.address);
-                            });
-                        } catch(e) {}
-                    });
-                    return { h1, addressLine, breadcrumbs, stars, ogImage, bodyText: fullText.substring(0, 6000) };
-                }""")
-                clean_h1 = re.sub(r"[•★*]+.*$", "", raw_meta.get("h1") or "").strip()
-                clean_h1 = re.sub(r"^(Angebote|Hotelbewertungen)\s+", "", clean_h1, flags=re.I).strip()
-                if clean_h1:
-                    meta["name"] = clean_h1
-                if raw_meta.get("stars"):
-                    meta["stars"] = raw_meta["stars"]
-                else:
-                    meta["stars"] = "5"
-                reg, sub_ort = classify_location(
-                    clean_h1,
-                    raw_meta.get("breadcrumbs", ""),
-                    raw_meta.get("addressLine", ""),
-                    raw_meta.get("bodyText", ""),
-                )
-                meta["region"] = reg
-                if sub_ort:
-                    meta["ort"] = sub_ort
-                meta["tags"] = extract_tags_from_text(raw_meta.get("bodyText", ""))
-                if raw_meta.get("ogImage"):
-                    meta["og_image"] = raw_meta["ogImage"]
-            except Exception:
-                pass
-
-        return payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta
-    finally:
-        try:
-            page.remove_listener("response", on_response)
-        except Exception:
-            pass
-
-
-# ------------------------------ Versand --------------------------------------
-def append_backup(rows: list) -> None:
-    new_file = not BACKUP_CSV.exists()
-    with open(BACKUP_CSV, "a", newline="", encoding="utf-8") as f:
-        w = csv.writer(f)
-        if new_file:
-            w.writerow(["Zeitstempel", "Hotel", "Günstigster_Preis_EUR", "Details"])
-        w.writerows(rows)
-
-
-def post_rows(rows: list, hotel_updates: list | None = None) -> bool:
-    payload = {"token": WEBHOOK_TOKEN, "rows": rows}
-    if hotel_updates:
-        payload["hotel_updates"] = hotel_updates
-
-    for i in range(1, 4):
-        try:
-            r = requests.post(WEBHOOK_URL, json=payload, timeout=120)
-            if r.ok and r.text.strip().startswith("ok"):
-                print(f"   ↳ Webhook: {r.text.strip()}")
-                return True
-            print(f"   ↳ Webhook-Antwort: {r.status_code} {r.text.strip()[:120]}")
-        except requests.RequestException as e:
-            print(f"   ↳ Webhook-Fehler: {type(e).__name__}")
-        time.sleep(5 * i)
-    return False
-
-
-def flush_rows(buffer: list, updates_buffer: list) -> bool:
-    if not buffer and not updates_buffer:
-        return True
-    while buffer or updates_buffer:
-        chunk = buffer[:POST_CHUNK]
-        upd_chunk = list(updates_buffer)
-        if not post_rows(chunk, upd_chunk):
-            return False
-        del buffer[:len(chunk)]
-        updates_buffer.clear()
-    return True
-
-
-def verify_webhook_and_push_images(hotels: list[dict]) -> bool:
-    if not WEBHOOK_URL:
-        print("ABBRUCH: WEBHOOK_URL fehlt!")
-        return False
-
-    print(f"Teste Webhook-Verbindung ({WEBHOOK_URL[:55]}...) ...")
-    initial_updates = []
-
-    for h in hotels:
-        upd = dict(h["auto_update"])
-        if not h["has_ru_focus"]:
-            if any(chain in h["name"].lower() for chain in RU_CHAINS):
-                upd["ru_focus"] = "TRUE"
-        if upd:
-            upd["url"] = h["raw_url"]
-            upd["name"] = h["name"]
-            initial_updates.append(upd)
-        h["auto_update"] = {}
-
-    if initial_updates:
-        print(f"Sende direkt {len(initial_updates)} Stammdaten-Updates an Google Sheets ...")
-        return post_rows([], initial_updates)
-
-    try:
-        r = requests.post(WEBHOOK_URL, json={"token": WEBHOOK_TOKEN, "ping": True}, timeout=30)
-        if r.ok and r.text.strip().startswith("ok"):
-            print(f"   ↳ Webhook-Test erfolgreich: {r.text.strip()}\n")
-            return True
-        print(f"   ↳ Webhook-Test FEHLGESCHLAGEN: {r.status_code} {r.text.strip()[:120]}")
-        return False
-    except requests.RequestException as e:
-        print(f"   ↳ Webhook-Test Netzwerkfehler: {e}")
-        return False
-
-
-# ------------------------------ Modi -----------------------------------------
-def mode_setup(engine: str):
-    session = BrowserSession(engine, show=True)
-    try:
-        ctx = session.start()
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto("https://www.holidaycheck.de/", timeout=60_000)
-        input("Cookie-Banner bestätigen. Dann hier ENTER drücken ... ")
-    finally:
-        session.close()
-
-
-def mode_probe(hotels, show: bool, engine: str):
-    h = hotels[0]
-    print(f"PROBE mit: {h['name']}\n{h['scrape_url']}\n")
-    session = BrowserSession(engine, show=show)
-    try:
-        ctx = session.start()
-        page = warmup_session(ctx)
-        payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
-            page, h["scrape_url"], need_meta=True
-        )
-    finally:
-        session.close()
-    print(f"Blockiert: {blocked} ({block_reason}) | Info-Redirect: {redirected_to_info}")
-    print(f"Gesehene APIs ({len(seen)}): {seen[:10]}")
-    print(f"Bewertung: {rating} / 6 | {rec}% | {count} Reviews")
-    print(f"Erkannte Stammdaten: {meta}")
-    price, details = extract_price(payloads)
-    print(f"Preis (extract_price): {price} [{details}] | Status: {classify_failure(payloads, blocked, redirected_to_info) if price is None else 'ok'}")
-    DEBUG_DIR.mkdir(exist_ok=True)
-    out = DEBUG_DIR / "probe_payloads.json"
-    out.write_text(json.dumps(payloads, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"Rohdaten gespeichert: {out} ({len(payloads)} API-Antworten)")
-
-
-def mode_run(hotels, show: bool, engine: str, chunk_label: str = "all") -> int:
-    if not verify_webhook_and_push_images(hotels):
-        print("ABBRUCH VOR START: Bitte Google Apps Script als 'Neue Version' bereitstellen!")
-        return 2
-
-    ts = (os.getenv("RUN_TIMESTAMP") or "").strip() or berlin_now().strftime("%Y-%m-%d %H:%M")
-    print(f"Starte Lauf (Paket: {chunk_label}, {len(hotels)} Hotels, Engine: {engine}, Zeitstempel: {ts})\n")
-    buffer: list = []
-    updates_buffer: list = []
-    stats: dict = defaultdict(int)
-    consecutive = 0
-    block_level = 0
-    aborted = False
-    post_ok = True
-
-    session = BrowserSession(engine, show=show)
-    try:
-        ctx = session.start()
-        page = warmup_session(ctx)
-        for i, h in enumerate(hotels, 1):
-            name = h["name"]
-            scrape_url = h["scrape_url"]
-            need_meta = h["need_page_meta"]
-
-            print(f"[{i}/{len(hotels)}] {name} ... ", end="", flush=True)
-            price, details, status = None, "", ""
-            payloads, blocked, block_reason, redirected_to_info, seen = [], False, "", False, []
-            rating = rec = count = ""
-            meta = {}
-
-            for attempt in (1, 2):
-                try:
-                    payloads, blocked, block_reason, redirected_to_info, seen, rating, rec, count, meta = fetch_offers(
-                        page, scrape_url, need_meta=need_meta
-                    )
-                    price, details = extract_price(payloads)
-                    status = ""
-                    if price is not None:
-                        block_level = 0
-                        break
-                    if redirected_to_info:
-                        break
-                    if blocked:
-                        if attempt == 1:
-                            wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
-                            block_level += 1
-                            print("")
-                            if block_level == 1:
-                                print(f"   ↳ Block erkannt ({block_reason or 'unbekannt'}) – kühle {wait_s}s ab (Profil bleibt) ...", flush=True)
-                                time.sleep(wait_s)
-                            else:
-                                ctx, page = rotate_browser(
-                                    session, wait_s, f"Block erkannt ({block_reason or 'unbekannt'})"
-                                )
-                            print(f"   ↳ Wiederhole [{i}/{len(hotels)}] {name} ... ", end="", flush=True)
-                        else:
-                            break
-                    elif attempt == 1:
-                        time.sleep(random.uniform(3, 5))
-                except Exception as e:
-                    payloads, blocked, block_reason, redirected_to_info = [], False, "", False
-                    err_msg = str(e).splitlines()[0][:80] if str(e) else ""
-                    status = f"error:{type(e).__name__}({err_msg})"
-                    print("")
-                    ctx, page = rotate_browser(
-                        session, random.uniform(10, 15), f"Browser-Neustart nach {type(e).__name__}"
-                    )
-
-            upd = dict(h["auto_update"])
-            if not h["has_name"] and meta.get("name"):
-                name = meta["name"]
-                upd["name"] = name
-            if not h["has_region"] and meta.get("region"):
-                upd["region"] = meta["region"]
-            if not h["has_ort"] and meta.get("ort"):
-                upd["ort"] = meta["ort"]
-            if not h["has_stars"] and meta.get("stars"):
-                upd["stars"] = meta["stars"]
-            if not h["has_tags"] and meta.get("tags"):
-                upd["tags"] = meta["tags"]
-            if "image" not in upd and meta.get("og_image"):
-                upd["image"] = meta["og_image"]
-
-            if not h["has_ru_focus"]:
-                if any(chain in name.lower() for chain in RU_CHAINS):
-                    upd["ru_focus"] = "TRUE"
-
-            if upd:
-                upd["url"] = h["raw_url"]
-                if not upd.get("name"):
-                    upd["name"] = name
-                updates_buffer.append(upd)
-
-            if price is not None:
-                row = [ts, name, price, build_details(details, rating, rec, count)]
-                stats["ok"] += 1
-                consecutive = 0
-                print(f"{price:.2f} EUR")
-            else:
-                status = status or classify_failure(payloads, blocked, redirected_to_info)
-                row = [ts, name, "", build_details(f"status={status}", rating, rec, count)]
-                stats[status.split(":")[0]] += 1
-                consecutive = 0 if status == "no_offer" else consecutive + 1
-                reason_info = f" ({block_reason})" if block_reason else (" (info-redirect)" if redirected_to_info else "")
-                print(f"{status}{reason_info}")
-                if consecutive == 1 and status in ("no_response", "blocked"):
-                    print("   ↳ DEBUG gesehen:", seen[:6])
-
-            append_backup([row])
-            buffer.append(row)
-
-            if consecutive >= MAX_CONSECUTIVE_FAILS:
-                print(f"\nAbbruch: {consecutive} Fehlschläge in Folge (IP-Schonung)")
-                aborted = True
-                break
-
-            if i % FLUSH_EVERY == 0:
-                post_ok = flush_rows(buffer, updates_buffer) and post_ok
-                if i < len(hotels) and not blocked:
-                    batch_wait = random.uniform(*PAUSE_BATCH)
-                    print(f"   ↳ Geplante Pause nach {i} Hotels ({batch_wait:.0f}s, Session & Tab bleiben aktiv) ...", flush=True)
-                    time.sleep(batch_wait)
-
-            if blocked and consecutive > 0:
-                wait_s = BLOCK_COOLDOWNS[min(block_level, len(BLOCK_COOLDOWNS) - 1)] + random.randint(0, 20)
-                ctx, page = rotate_browser(session, wait_s, "Abkühlpause vor nächstem Hotel")
-            elif i % FLUSH_EVERY != 0:
-                time.sleep(random.uniform(*PAUSE_HOTEL))
-    finally:
-        session.close()
-
-    post_ok = flush_rows(buffer, updates_buffer) and post_ok
-    print("\nZusammenfassung:", dict(stats))
-    if not post_ok:
-        print(f"Webhook-Versand unvollständig – alle Zeilen liegen in {BACKUP_CSV}")
-        return 2
-    if aborted:
-        return 3
-    return 0 if stats["ok"] > 0 else 1
-
-
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--setup", action="store_true")
-    ap.add_argument("--probe", action="store_true")
-    ap.add_argument("--show", action="store_true")
-    ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--chunk", type=str, default="all", help="Teilbereich, z. B. 1/3, 2/3, 3/3, 1/2, 2/2 oder all")
-    ap.add_argument("--engine", type=str, default=BROWSER_ENGINE, help="Browser-Engine: camoufox oder chrome")
-    args, _ = ap.parse_known_args()
-
-    if args.setup:
-        return mode_setup(args.engine) or 0
-    hotels = load_hotels(None)
-    total_all = len(hotels)
-    hotels, start_idx, end_idx = slice_chunk(hotels, args.chunk)
-    if args.limit:
-        hotels = hotels[: args.limit]
-    if not hotels:
-        return 1
-    if args.probe:
-        return mode_probe(hotels, args.show, args.engine) or 0
-    chunk_label = f"{args.chunk} (Hotels {start_idx}-{end_idx} von {total_all})" if args.chunk.lower() != "all" else f"all ({total_all})"
-    return mode_run(hotels, args.show, args.engine, chunk_label=chunk_label)
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+def rotate_browser(session: BrowserSession, wait_s: float,
