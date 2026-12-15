@@ -8,7 +8,7 @@ Features dieser Version:
 - Verbessertes Warmup mit echten Maus-/Scroll-Signalen, Usercentrics-Banner & _abck-Diagnose
 - Live-Preis-Check: wartet auf Abschluss von "wir kontaktieren den Veranstalter"
   und wertet nur die aktuellste API-Antwort aus (keine Phantom-/Cache-Preise)
-- 3-Paket-Aufteilung (--chunk 1/3, 2/3, 3/3, 1/2, 2/2 oder all) gegen Akamais IP-Limit
+- Paket-Aufteilung (--chunk 1/7 bis 7/7 oder all) + gemeinsamer RUN_TIMESTAMP für Gesamt-Scans
 - Automatische /hi/ -> /ho/ Umwandlung & sofortige Info-Redirect-Erkennung
 - Automatische Stammdaten-Ergänzung (Region, Ort, Sterne, Tags, Bild, RU-Fokus)
 - Optionaler HTTP/SOCKS-Proxy via Umgebungsvariable PROXY_URL (leer = direkt/VPN)
@@ -953,8 +953,8 @@ def mode_run(hotels, show: bool, engine: str, chunk_label: str = "all") -> int:
         print("ABBRUCH VOR START: Bitte Google Apps Script als 'Neue Version' bereitstellen!")
         return 2
 
-    print(f"Starte Lauf (Paket: {chunk_label}, {len(hotels)} Hotels, Engine: {engine})\n")
-    ts = berlin_now().strftime("%Y-%m-%d %H:%M")
+    ts = (os.getenv("RUN_TIMESTAMP") or "").strip() or berlin_now().strftime("%Y-%m-%d %H:%M")
+    print(f"Starte Lauf (Paket: {chunk_label}, {len(hotels)} Hotels, Engine: {engine}, Zeitstempel: {ts})\n")
     buffer: list = []
     updates_buffer: list = []
     stats: dict = defaultdict(int)
