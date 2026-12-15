@@ -403,6 +403,9 @@ jobs:
           TZ: Europe/Berlin
           LIMIT: ${{ github.event.inputs.limit || '0' }}
         run: |
+          export RUN_TIMESTAMP=$(TZ=Europe/Berlin date "+%Y-%m-%d %H:%M")
+          echo "Gemeinsamer Zeitstempel für alle Pakete: $RUN_TIMESTAMP"
+
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             CHUNK="${{ github.event.inputs.chunk || 'all' }}"
           else
@@ -433,6 +436,7 @@ jobs:
                 "PATH=$PATH" \
                 "HOME=$HOME" \
                 "TZ=Europe/Berlin" \
+                "RUN_TIMESTAMP=$RUN_TIMESTAMP" \
                 "SHEET_ID=$SHEET_ID" \
                 "WEBHOOK_URL=$WEBHOOK_URL" \
                 "WEBHOOK_TOKEN=$WEBHOOK_TOKEN" \
