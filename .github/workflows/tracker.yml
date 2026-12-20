@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       chunk:
-        description: 'all = alle 224 Hotels am Stück | test-reconnect = 1-Min-Test für FRITZ!Box IP-Wechsel'
+        description: 'all = alle Hotels am Stück | test-reconnect = 1-Min-Test für FRITZ!Box IP-Wechsel'
         required: false
         default: 'all'
         type: choice
@@ -19,7 +19,7 @@ on:
           - '6/7'
           - '7/7'
       limit:
-        description: 'Anzahl Hotels pro Paket zum Testen (0 = alle 32 pro Paket)'
+        description: 'Anzahl Hotels pro Paket zum Testen (0 = alle im Paket)'
         required: false
         default: '0'
       engine:
@@ -30,8 +30,12 @@ on:
         options:
           - 'camoufox'
           - 'chrome'
+      timestamp:
+        description: 'Optionaler fester Zeitstempel (z. B. 2026-12-20 11:14 zum Nachholen; leer = aktuell)'
+        required: false
+        default: ''
   schedule:
-    # 1x täglich nachts (03:30 Uhr Winterzeit / 04:30 Uhr Sommerzeit DE) -> alle 224 Hotels am Stück
+    # 1x täglich nachts (03:30 Uhr Winterzeit / 04:30 Uhr Sommerzeit DE) -> alle Hotels am Stück
     - cron: '30 2 * * *'
 
 concurrency:
@@ -51,6 +55,12 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.10'
+
+      - name: Syntax-Check tracker.py
+        if: ${{ github.event.inputs.chunk != 'test-reconnect' }}
+        run: |
+          python -m py_compile tracker.py
+          echo "Syntax-Check tracker.py OK"
 
       - name: Install Dependencies
         if: ${{ github.event.inputs.chunk != 'test-reconnect' }}
@@ -402,8 +412,13 @@ jobs:
           BROWSER_CHANNEL: chrome
           TZ: Europe/Berlin
           LIMIT: ${{ github.event.inputs.limit || '0' }}
+          CUSTOM_TIMESTAMP: ${{ github.event.inputs.timestamp || '' }}
         run: |
-          export RUN_TIMESTAMP=$(TZ=Europe/Berlin date "+%Y-%m-%d %H:%M")
+          if [ -n "$CUSTOM_TIMESTAMP" ]; then
+            export RUN_TIMESTAMP="$CUSTOM_TIMESTAMP"
+          else
+            export RUN_TIMESTAMP=$(TZ=Europe/Berlin date "+%Y-%m-%d %H:%M")
+          fi
           echo "Gemeinsamer Zeitstempel für alle Pakete: $RUN_TIMESTAMP"
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -412,12 +427,23 @@ jobs:
             CHUNK="all"
           fi
 
+          reconnect_with_retry() {
+            if [ -n "$PROXY_URL" ]; then
+              return 0
+            fi
+            if ! /tmp/vpn_ctl.sh reconnect; then
+              echo "[WARN] Erster IP-Wechsel meldete Fehler, probiere nach 15s noch einmal..."
+              sleep 15
+              /tmp/vpn_ctl.sh reconnect
+            fi
+          }
+
           if [ "$CHUNK" = "test-reconnect" ]; then
             if [ -n "$PROXY_URL" ]; then
               echo "PROXY_URL ist gesetzt -> kein FRITZ!Box-Reconnect noetig."
               exit 0
             fi
-            /tmp/vpn_ctl.sh reconnect
+            reconnect_with_retry
             echo "TEST ERFOLGREICH! Der automatische FRITZ!Box IP-Wechsel ueber GitHub funktioniert."
             exit 0
           fi
@@ -447,18 +473,25 @@ jobs:
             fi
           }
 
+          run_chunk_with_retry() {
+            local part="$1"
+            local rc=0
+            run_single_chunk "$part" || rc=$?
+            if [ "$rc" -eq 3 ] && [ -z "$PROXY_URL" ]; then
+              echo "[WARN] Paket ${part} wurde von Akamai blockiert (rc=3) -> ziehe neue FRITZ!Box-IP und wiederhole Paket ${part}..."
+              reconnect_with_retry
+              rc=0
+              run_single_chunk "$part" || rc=$?
+            fi
+            return "$rc"
+          }
+
           if [ "$CHUNK" = "all" ]; then
             FAILED=""
             for PART in 1/7 2/7 3/7 4/7 5/7 6/7 7/7; do
-              if [ "$PART" != "1/7" ] && [ -z "$PROXY_URL" ]; then
-                if ! /tmp/vpn_ctl.sh reconnect; then
-                  echo "[WARN] Erster IP-Wechsel meldete Fehler, probiere nach 15s noch einmal..."
-                  sleep 15
-                  /tmp/vpn_ctl.sh reconnect
-                fi
-              fi
+              reconnect_with_retry
               RC=0
-              run_single_chunk "$PART" || RC=$?
+              run_chunk_with_retry "$PART" || RC=$?
               if [ "$RC" -ne 0 ]; then
                 echo "[WARN] Paket ${PART} beendet mit Code ${RC}"
                 FAILED="${FAILED} ${PART}(rc=${RC})"
@@ -468,9 +501,10 @@ jobs:
               echo "FERTIG MIT WARNUNGEN in folgenden Paketen:${FAILED}"
               exit 1
             fi
-            echo "ALLE 7 PAKETE (224 HOTELS) ERFOLGREICH ABGESCHLOSSEN!"
+            echo "ALLE 7 PAKETE ERFOLGREICH ABGESCHLOSSEN!"
           else
-            run_single_chunk "$CHUNK"
+            reconnect_with_retry
+            run_chunk_with_retry "$CHUNK"
           fi
 
       - name: Stop WireGuard VPN
