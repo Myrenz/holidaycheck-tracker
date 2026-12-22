@@ -35,8 +35,10 @@ on:
         required: false
         default: ''
   schedule:
-    # 1x täglich nachts (03:30 Uhr Winterzeit / 04:30 Uhr Sommerzeit DE) -> alle Hotels am Stück
-    - cron: '30 2 * * *'
+    # 3x täglich komplett (alle 7 Pakete + automatischer FRITZ!Box-IP-Wechsel)
+    - cron: '30 2 * * *'   # 03:30 Uhr Winterzeit / 04:30 Uhr Sommerzeit
+    - cron: '30 8 * * *'   # 09:30 Uhr Winterzeit / 10:30 Uhr Sommerzeit
+    - cron: '30 14 * * *'  # 15:30 Uhr Winterzeit / 16:30 Uhr Sommerzeit
 
 concurrency:
   group: holidaycheck-tracker
